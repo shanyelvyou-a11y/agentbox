@@ -1,4 +1,48 @@
-# AgentBox v1.0.0 — Release Notes (draft)
+# AgentBox v1.1.0 — Release Notes
+
+Sending + MCP listing readiness, on top of the v1.0.0 receive core.
+
+## What's new
+
+- **Allowlist-gated sending** (`send_email` MCP tool +
+  `POST /inboxes/{addr}/send`): From fixed to the sending inbox; recipients
+  restricted to the operator allowlist (`SEND_ALLOWLIST`, empty by default
+  in this snapshot — the allowlist plus limits are the approval model;
+  there is no per-message owner approval prompt and no anonymous sending);
+  20 sends/inbox/day, 80/day deployment-wide; `idempotency_key` replay
+  returns the recorded outcome instead of sending twice; provider
+  timeout/5xx returns `status: "unknown"` and must not be resent. Resend
+  primary, Brevo backup, failover only on definite rejections; operator
+  kill switch available.
+- **Smart inbox tools**: `get_actionable` (pending actionable mail) and
+  `report_outcome` (handling feedback) join the MCP tool set — seven tools
+  total, each with `title` and honest MCP `annotations`
+  (readOnly/destructive/idempotent/openWorld hints).
+- **MCP protocol compliance**: `initialize` negotiates from the supported
+  versions (2025-06-18 / 2025-03-26 / 2024-11-05) instead of echoing any
+  client-supplied version; HTTP 401s (REST and MCP tool-level) carry
+  `WWW-Authenticate: Bearer`.
+- **Read-only mode**: `AGENTBOX_READ_ONLY=1` exposes only the four read
+  tools, refuses write-tool calls, and 403s the REST write endpoints.
+  Default off.
+- **Directory metadata**: `server.json` (official MCP Registry format) and
+  a Glama score badge in the README. Version is unified at 1.1.0 across
+  `serverInfo`, `package.json`, and these notes; `/health` reports it.
+- Docs (`install.md`, `llms.txt`, README) rewritten to match: seven tools,
+  sending guardrails, read-only mode, and the honest positioning — no
+  OAuth, no self-service signup, inbox creation is operator-only,
+  self-hosting is the public route.
+
+## Still true / still limited
+
+Everything in the v1.0.0 limits below except "receive-only" (superseded by
+the gated sending above): no delete-inbox API, lost API keys unrecoverable,
+200 Email Routing rules per zone ceiling, eventual consistency, attachment
+metadata only.
+
+---
+
+# AgentBox v1.0.0 — Release Notes (historical)
 
 First public release of AgentBox: an open-source, self-hosted email inbox
 service for AI agents, running on Cloudflare Workers + KV.

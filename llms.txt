@@ -1,20 +1,21 @@
 # AgentBox
 
-> Email inboxes for AI agents: create an inbox via API or MCP, receive mail with verification codes and confirmation links extracted as structured JSON, get notified by webhook or long-poll. Receive-only, running on Cloudflare Workers + KV.
+> Email inboxes for AI agents: create an inbox via API or MCP, receive mail with verification codes and confirmation links extracted as structured JSON, review actionable mail, get notified by webhook or long-poll, and send to operator-allowlisted recipients under daily limits. Open-source and self-hosted on Cloudflare Workers + KV; a deployed instance is operator-run (no OAuth, no self-service signup — inbox creation needs the operator ADMIN token).
 
 ## Docs
 
-- [Install & integration guide (install.md)](https://agentbox.example.com/install.md): Full machine-readable guide — quickstart, MCP client config, self-check script, troubleshooting, hard limits. Read this first.
-- [Health check](https://agentbox.example.com/health): Live status: {"ok": true, service, domain, inbox count}.
+- [Install & integration guide (install.md)](https://agentbox.example.com/install.md): Full machine-readable guide — quickstart, MCP client config, sending guardrails, self-check script, troubleshooting, hard limits. Read this first.
+- [Health check](https://agentbox.example.com/health): Live status: {"ok": true, service, version, read_only, domain, inbox count}.
 
 ## API summary
 
 - Base URL: https://agentbox.example.com
 - Receiving domain: mail.example.com
-- REST: POST /inboxes (admin Bearer token) creates an inbox and returns address, api_key, webhook_secret (shown once only). GET /inboxes/{address}/messages, GET /inboxes/{address}/messages/{id}, GET /inboxes/{address}/wait?timeout&after (per-inbox API key as Bearer token).
-- MCP: POST /mcp — stateless Streamable HTTP, JSON-RPC 2.0. Tools: create_inbox (admin token), list_messages, get_message, wait_for_message (per-inbox API key in the Authorization header).
+- REST: POST /inboxes (admin Bearer token) creates an inbox and returns address, api_key, webhook_secret (shown once only). GET /inboxes/{address}/messages, GET /inboxes/{address}/messages/{id}, GET /inboxes/{address}/wait?timeout&after, POST /inboxes/{address}/send, PATCH /inboxes/{address}/webhook (per-inbox API key as Bearer token; a key only opens its own inbox — missing/wrong key 401 with WWW-Authenticate, another inbox's key 403).
+- MCP: POST /mcp — stateless Streamable HTTP, JSON-RPC 2.0, protocol versions 2025-06-18 / 2025-03-26 / 2024-11-05 negotiated at initialize. Seven tools, each with title and annotations: get_actionable, list_messages, get_message, wait_for_message (read-only); report_outcome, create_inbox (admin token), send_email (write, destructiveHint; send_email also openWorldHint). Auth is the Authorization: Bearer header of the MCP request (admin token for create_inbox, per-inbox key otherwise). AGENTBOX_READ_ONLY=1 hides and refuses the write tools.
+- Sending: From fixed to your inbox address; recipients restricted to the operator allowlist (that allowlist plus limits is the approval model — no per-message approval prompt, no anonymous sending); 20 sends/inbox/day, 80/day deployment-wide; idempotency_key makes retries safe, status "unknown" means do not resend.
 - Webhooks: optional per-inbox callback on new mail, signed with HMAC-SHA256 using the per-inbox webhook_secret.
 
 ## Limits
 
-- Receive-only (no sending). 500 messages per inbox per day. Attachments stored as metadata only. Inbox cap MAX_INBOXES (default 200); each inbox uses one Cloudflare Email Routing literal rule, and rules are capped at 200 per zone. Storage is eventually consistent (re-read after ~10 seconds).
+- No OAuth and no self-service signup; self-hosting is the public route. 500 received messages per inbox per day. Attachments stored as metadata only. Inbox cap MAX_INBOXES (default 200); each inbox uses one Cloudflare Email Routing literal rule, and rules are capped at 200 per zone. Storage is eventually consistent (re-read after ~10 seconds).

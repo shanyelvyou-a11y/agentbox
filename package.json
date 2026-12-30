@@ -1,1 +1,16 @@
-{"dependencies":{"postal-mime":"^2.4.1"},"description":"Email inboxes for AI agents — open-source, self-hosted on Cloudflare Workers + KV. Receive-only, with automatic verification-code and confirmation-link extraction, signed webhooks, REST API and MCP server.","license":"MIT","main":"src/index.js","name":"agentbox","scripts":{"deploy":"wrangler deploy","test":"node tests/v2-harness.mjs && node tests/mcp-harness.mjs"},"type":"module","version":"1.0.0"}
+{
+  "dependencies": {
+    "postal-mime": "^2.4.1"
+  },
+  "description": "Email inboxes for AI agents - open-source, self-hosted on Cloudflare Workers + KV. Structured code/link extraction, signed webhooks, allowlist-gated sending, REST API and MCP server.",
+  "license": "MIT",
+  "main": "src/index.js",
+  "name": "agentbox",
+  "scripts": {
+    "test": "node tests/v2-harness.mjs && node tests/mcp-harness.mjs && node tests/send-core.test.mjs && node --test tests/kv-counter.test.mjs tests/no-list-fallback.test.mjs && node tests/smart-inbox.test.mjs && node tests/l2-extraction.test.mjs && node tests/integration-v2.test.mjs && node tests/receipt-tracking.test.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "type": "module",
+  "version": "1.1.0",
+  "mcpName": "io.github.shanyelvyou-a11y/agentbox"
+}

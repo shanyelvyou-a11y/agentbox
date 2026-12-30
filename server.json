@@ -1,0 +1,25 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.shanyelvyou-a11y/agentbox",
+  "title": "AgentBox",
+  "description": "Self-hosted email inboxes for AI agents with structured code/link extraction and gated sending.",
+  "version": "1.1.0",
+  "repository": {
+    "url": "https://github.com/shanyelvyou-a11y/agentbox",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://agent-mail.shanyelvyou.workers.dev/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer <token>: the operator admin token for create_inbox, otherwise the per-inbox API key. No OAuth and no self-service signup; self-hosting is the public route.",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

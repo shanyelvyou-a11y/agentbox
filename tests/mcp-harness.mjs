@@ -59,10 +59,14 @@ async function sendMail(env, to, code) {
   const env = mkEnv();
   const init = await mcpCall(env, 'initialize', { protocolVersion: '2025-03-26', capabilities: {} });
   check('initialize 200 jsonrpc', init.res.status === 200 && init.body.jsonrpc === '2.0' && init.body.id === 1);
-  check('initialize echoes client protocolVersion', init.body.result.protocolVersion === '2025-03-26');
+  check('initialize negotiates supported client protocolVersion', init.body.result.protocolVersion === '2025-03-26');
+  const initUnknown = await mcpCall(env, 'initialize', { protocolVersion: '2099-01-01', capabilities: {} });
+  check('initialize unknown version -> latest supported, never echoed', initUnknown.body.result.protocolVersion === '2025-06-18');
+  const initOld = await mcpCall(env, 'initialize', { protocolVersion: '2024-11-05', capabilities: {} });
+  check('initialize negotiates 2024-11-05', initOld.body.result.protocolVersion === '2024-11-05');
   check('initialize capabilities + serverInfo', init.body.result.capabilities && 'tools' in init.body.result.capabilities
     && init.body.result.serverInfo.name === 'agent-mail' && init.body.result.serverInfo.title === 'AgentBox'
-    && init.body.result.serverInfo.version === '0.3.0');
+    && init.body.result.serverInfo.version === '1.1.0');
   const initDefault = await mcpCall(env, 'initialize', {});
   check('initialize defaults protocolVersion 2025-06-18', initDefault.body.result.protocolVersion === '2025-06-18');
   const ping = await mcpCall(env, 'ping', {});
@@ -80,7 +84,21 @@ async function sendMail(env, to, code) {
   const { body } = await mcpCall(env, 'tools/list', {});
   const tools = body.result.tools;
   const names = tools.map((t) => t.name).sort();
-  check('tools/list has exactly the 4 tools', JSON.stringify(names) === JSON.stringify(['create_inbox', 'get_message', 'list_messages', 'wait_for_message']), names.join(','));
+  check('tools/list has seven tools', JSON.stringify(names) === JSON.stringify(['create_inbox', 'get_actionable', 'get_message', 'list_messages', 'report_outcome', 'send_email', 'wait_for_message'].sort()), names.join(','));
+  check('every tool has title + annotations', tools.every((t) => typeof t.title === 'string' && t.title.length > 0
+    && t.annotations && typeof t.annotations.readOnlyHint === 'boolean'
+    && typeof t.annotations.destructiveHint === 'boolean'
+    && typeof t.annotations.idempotentHint === 'boolean'
+    && typeof t.annotations.openWorldHint === 'boolean'));
+  const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+  check('read tools are readOnlyHint=true, openWorldHint=false',
+    ['get_actionable', 'list_messages', 'get_message', 'wait_for_message']
+      .every((n) => byName[n].annotations.readOnlyHint === true && byName[n].annotations.openWorldHint === false));
+  check('write tools are destructiveHint=true, readOnlyHint=false',
+    ['report_outcome', 'create_inbox', 'send_email']
+      .every((n) => byName[n].annotations.destructiveHint === true && byName[n].annotations.readOnlyHint === false));
+  check('send_email openWorldHint=true, idempotentHint=false (key is caller-supplied)',
+    byName.send_email.annotations.openWorldHint === true && byName.send_email.annotations.idempotentHint === false);
   check('every tool has description with "use when" semantics',
     tools.every((t) => typeof t.description === 'string' && /use when/i.test(t.description)));
   check('every tool inputSchema marks required fields',
@@ -100,6 +118,14 @@ let mcpBox;
   check('create_inbox without admin token -> isError status 401',
     noAdmin.result.isError === true && JSON.parse(noAdmin.result.content[0].text).status === 401);
   check('failed create stored nothing', (await mainEnv.KV.get('inbox|noadmin@mail.example.com')) === null);
+  check('MCP tool-level 401 carries WWW-Authenticate Bearer header',
+    /^Bearer/.test(noAdmin.res.headers.get('www-authenticate') || ''));
+  const rest401 = await worker.fetch(new Request('http://local/inboxes', { method: 'POST', body: '{}' }), mainEnv, ctx());
+  check('REST 401 carries WWW-Authenticate Bearer header',
+    rest401.status === 401 && /^Bearer/.test(rest401.headers.get('www-authenticate') || ''));
+  const rest401b = await worker.fetch(new Request('http://local/inboxes/mcpbox@mail.example.com/messages'), mainEnv, ctx());
+  check('REST read 401 (missing key) carries WWW-Authenticate',
+    rest401b.status === 401 && /^Bearer/.test(rest401b.headers.get('www-authenticate') || ''));
 
   const created = await toolCall(mainEnv, 'create_inbox', { name: 'mcpbox' }, 'test-admin');
   check('create_inbox via MCP succeeds (isError false)', created.result.isError === false);
@@ -188,7 +214,45 @@ let mcpBox;
   check('GET /mcp -> 405', get.status === 405);
 }
 
-/* ---- 7. docs routes + homepage links ---- */
+/* ---- 7. read-only mode (AGENTBOX_READ_ONLY=1) ---- */
+{
+  const roEnv = mkEnv({ AGENTBOX_READ_ONLY: '1' });
+  // Seed an inbox directly (create is a write and must be refused in RO mode).
+  const created = await toolCall(mainEnv, 'create_inbox', { name: 'robox' }, 'test-admin');
+  const roBox = created.result.structuredContent;
+  for (const [k, v] of mainEnv.KV.map) roEnv.KV.map.set(k, v);
+  const { body } = await mcpCall(roEnv, 'tools/list', {});
+  const names = body.result.tools.map((t) => t.name).sort();
+  check('read-only tools/list exposes only the four read tools',
+    JSON.stringify(names) === JSON.stringify(['get_actionable', 'get_message', 'list_messages', 'wait_for_message']), names.join(','));
+  for (const [name, args, token] of [
+    ['create_inbox', { name: 'rocreated' }, 'test-admin'],
+    ['send_email', { address: roBox.address, to: 'agent1@mail.example.com', subject: 'x', text: 'y' }, roBox.api_key],
+    ['report_outcome', { address: roBox.address, message_id: 'm1', outcome: 'acted' }, roBox.api_key],
+  ]) {
+    const r = await toolCall(roEnv, name, args, token);
+    check('read-only refuses write tool ' + name + ' (403)',
+      r.result.isError === true && JSON.parse(r.result.content[0].text).status === 403);
+  }
+  const read = await toolCall(roEnv, 'list_messages', { address: roBox.address }, roBox.api_key);
+  check('read-only still allows read tools', read.result.isError === false);
+  const restCreate = await worker.fetch(new Request('http://local/inboxes', {
+    method: 'POST', headers: { authorization: 'Bearer test-admin', 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'rorest' }),
+  }), roEnv, ctx());
+  check('read-only refuses REST create (403)', restCreate.status === 403);
+  const restSend = await worker.fetch(new Request('http://local/inboxes/' + roBox.address + '/send', {
+    method: 'POST', headers: { authorization: 'Bearer ' + roBox.api_key, 'content-type': 'application/json' },
+    body: JSON.stringify({ to: 'agent1@mail.example.com', subject: 'x', text: 'y' }),
+  }), roEnv, ctx());
+  check('read-only refuses REST send (403)', restSend.status === 403);
+  const health = await worker.fetch(new Request('http://local/health'), roEnv, ctx());
+  const healthBody = await health.json();
+  check('/health reports version 1.1.0 + read_only true',
+    healthBody.version === '1.1.0' && healthBody.read_only === true);
+}
+
+/* ---- 8. docs routes + homepage links ---- */
 {
   const env = mkEnv();
   const im = await worker.fetch(new Request('http://local/install.md'), env, ctx());
@@ -202,6 +266,11 @@ let mcpBox;
   check('/llms.txt 200 text/plain', ll.status === 200 && /text\/plain/.test(ll.headers.get('content-type') || ''));
   check('/llms.txt contains summary + install link',
     llText.includes('# AgentBox') && llText.includes('/install.md') && llText.includes('wait_for_message'));
+  check('docs describe all seven tools + sending guardrails, no receive-only claim',
+    ['get_actionable', 'report_outcome', 'create_inbox', 'list_messages', 'get_message', 'send_email', 'wait_for_message']
+      .every((n) => imText.includes(n) && llText.includes(n))
+    && !/receive-only/i.test(imText) && !/receive-only/i.test(llText)
+    && imText.includes('AGENTBOX_READ_ONLY'));
   const home = await worker.fetch(new Request('http://local/'), env, ctx());
   const homeText = await home.text();
   check('homepage links install.md, llms.txt and /mcp',

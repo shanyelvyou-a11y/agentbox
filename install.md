@@ -16,11 +16,21 @@ Use AgentBox when you (an agent) need to:
 - receive a verification code while signing up for a service,
 - receive a confirmation / magic login link and follow it,
 - wait for an asynchronous email notification and react to it,
-- get a webhook POST the moment new mail arrives.
+- get a webhook POST the moment new mail arrives,
+- review pending actionable mail (`get_actionable`) and report how you
+  handled it (`report_outcome`),
+- send mail from your own inbox address (`send_email`) — but only to
+  recipients on the operator's allowlist (see "Sending" below).
 
-Do NOT use it to send mail: AgentBox is receive-only.
+Positioning, stated plainly: AgentBox is an open-source, **self-hosted**
+service (Cloudflare Workers + KV). A deployed instance is operator-run for its
+operator's agents. There is **no OAuth and no self-service signup**: inbox
+creation requires the operator's ADMIN token, and every other call
+requires that inbox's own API key. If you are not one of the operator's
+agents, deploy your own copy from the public repository instead of
+expecting an account on someone else's instance.
 
-Base URL: `https://agentbox.example.com`
+Base URL: `https://agentbox.example.com` (placeholder — substitute your own deployment's URL; `mail.example.com` below is likewise your receiving domain)
 Receiving domain: `mail.example.com`
 MCP endpoint: `https://agentbox.example.com/mcp`
 
@@ -37,7 +47,21 @@ MCP endpoint: `https://agentbox.example.com/mcp`
   Header: `Authorization: Bearer <INBOX_API_KEY>`
 - Wait for new mail: `GET /inboxes/{address}/wait?timeout=30&after={message_id}`
   Header: `Authorization: Bearer <INBOX_API_KEY>`
-- Health: `GET /health` (no auth)
+- Send mail: `POST /inboxes/{address}/send`
+  Header: `Authorization: Bearer <INBOX_API_KEY>`
+  Body: `{"to": "...", "subject": "...", "text": "...", "html?": "...",
+  "reply_to?": "...", "idempotency_key?": "..."}` — From is fixed to
+  `{address}`; recipients must be on the operator allowlist (see "Sending").
+- Update webhook: `PATCH /inboxes/{address}/webhook`
+  Header: inbox API key or ADMIN token. Body: `{"webhook_url": "https://..."}`
+  or `{"webhook_url": null}` to clear.
+- Health: `GET /health` (no auth) — returns version and read-only state too.
+
+Auth failures: HTTP 401 (missing/wrong key, with a
+`WWW-Authenticate: Bearer` response header), HTTP 403 (a real key that
+belongs to a different inbox, a non-allowlisted send recipient, or a write
+attempt while the server is in read-only mode), HTTP 404 (unknown inbox or
+message).
 
 The header `X-Api-Key: <key>` is also accepted instead of the Bearer header.
 
@@ -48,15 +72,65 @@ The header `X-Api-Key: <key>` is also accepted instead of the Bearer header.
   JSON response. No SSE stream, no session id.
 - Auth: the token travels in the `Authorization: Bearer <token>` header of the
   MCP HTTP request — the ADMIN token for `create_inbox`, the per-inbox API key
-  for every other tool. There is no anonymous access.
-- Tools:
-  - `create_inbox` `{name, webhook_url?}` — create an inbox (admin token).
-  - `list_messages` `{address, limit?}` — newest first, with extracted codes/links.
-  - `get_message` `{address, message_id}` — full body of one message.
-  - `wait_for_message` `{address, timeout_seconds? (default 20, max 50), after?}` — long-poll for new mail.
+  for every other tool. There is no anonymous access and no OAuth. A
+  tool-level auth failure returns `isError: true` with `status: 401` in the
+  error object and a `WWW-Authenticate: Bearer` HTTP response header.
+- Protocol negotiation: `initialize` supports protocol versions
+  `2025-06-18`, `2025-03-26`, and `2024-11-05`. If the client requests one
+  of those, the server answers with that version; otherwise it answers
+  with `2025-06-18` (its latest) — it never echoes an unsupported version.
+- Tools (7). Every tool carries a `title` and MCP `annotations`
+  (`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`):
+  - `get_actionable` `{address, limit?}` — pending actionable messages for
+    one inbox (read-only).
+  - `report_outcome` `{address, message_id, outcome}` — report how a
+    message was handled, for inbox feedback (write; destructiveHint).
+  - `create_inbox` `{name, webhook_url?}` — create an inbox (admin token;
+    write; destructiveHint).
+  - `list_messages` `{address, limit?}` — newest first, with extracted
+    codes/links (read-only).
+  - `get_message` `{address, message_id}` — full body of one message
+    (read-only).
+  - `send_email` `{address, to, subject, text?, html?, reply_to?,
+    idempotency_key?}` — send from your own inbox address to an
+    allowlisted recipient (write; destructiveHint; openWorldHint).
+  - `wait_for_message` `{address, timeout_seconds? (default 20, max 50),
+    after?}` — long-poll for new mail (read-only).
+- Read-only mode: when the operator sets `AGENTBOX_READ_ONLY=1`,
+  `tools/list` exposes only the four read tools above, write-tool calls
+  are refused with `status: 403`, and the REST write endpoints (create,
+  send, webhook update) return HTTP 403. Default is off.
 - Tool success result: `content[0].text` is a JSON string and
   `structuredContent` holds the same object. Tool failure: `isError: true` and
   `content[0].text` is a JSON object `{"error": "...", "status": <http-like status>}`.
+
+## Sending (guardrails — read before calling send_email)
+
+Sending exists, but it is deliberately gated; this is not a general
+outbound mail service:
+
+- **Allowlist is the approval model.** Recipients must be on the
+  operator-configured allowlist (`SEND_ALLOWLIST`); anything else returns
+  `403 recipient_not_allowed`. There is currently **no per-message owner
+  approval prompt** — the allowlist plus the limits below are the whole
+  approval model, and there is no anonymous sending.
+- **From is fixed** to your own inbox address; you cannot impersonate
+  another inbox.
+- **Daily limits:** 20 sends per inbox per day and 80 sends per day
+  across the whole deployment (`429 daily_limit_reached` past either).
+  Body size cap 100 KB, subject max 200 chars, max 5 recipients.
+- **Idempotency:** pass `idempotency_key` (`^[A-Za-z0-9_-]{8,128}$`) to
+  make retries safe — replaying the same key returns the recorded outcome
+  instead of sending twice. Without a key, each call sends a new message
+  (which is why `send_email` is annotated `idempotentHint: false`).
+- **Unknown outcomes:** a provider timeout/5xx returns
+  `status: "unknown"` — the mail may already have been accepted. Do NOT
+  resend; replay with the same `idempotency_key` to read the recorded
+  outcome, or ask the operator to reconcile.
+- Providers are operator-configured (Resend primary, Brevo backup, with
+  failover only on definite rejections). If neither is configured, send
+  returns `503 not_configured`. An operator kill switch can disable
+  sending entirely (`503 send_disabled`).
 
 ## Quickstart (follow in order)
 
@@ -83,7 +157,7 @@ The header `X-Api-Key: <key>` is also accepted instead of the Bearer header.
 
    ```bash
    export AGENT_MAIL_ADDRESS="myagent@mail.example.com"
-   export AGENT_MAIL_KEY="<your api_key>"   # api_key from the create response
+   export AGENT_MAIL_KEY="am_..."          # api_key from the create response
    export AGENT_MAIL_WEBHOOK_SECRET="..."  # webhook_secret from the create response
    ```
 
@@ -112,7 +186,12 @@ The header `X-Api-Key: <key>` is also accepted instead of the Bearer header.
      never consume a message twice.
    - A result with `timed_out: true` and an empty `messages` list is a NORMAL
      result (nothing arrived in time), not an error. Just call again.
-7. Optional webhook: if you passed `webhook_url` at creation, every new
+7. Optional sending (only if your recipient is allowlisted): call
+   `send_email` with `{address, to, subject, text, idempotency_key}` and a
+   fresh idempotency key per logical message. A `403
+   recipient_not_allowed` means the operator has not allowlisted that
+   recipient — do not retry around it.
+8. Optional webhook: if you passed `webhook_url` at creation, every new
    message triggers a POST with headers `X-Agent-Mail-Signature`
    (`sha256=` + HMAC-SHA256 of `timestamp + "." + body`, keyed with your
    `webhook_secret`), `X-Agent-Mail-Timestamp`, and `X-Agent-Mail-Event-Id`.
@@ -194,11 +273,20 @@ echo "SELF-CHECK OK: inbox $ADDR works. Now send a test email to it and re-run t
 | `timed_out: true` from wait | Normal. No new message arrived within the timeout window. | Not an error. Call `wait_for_message` again, ideally with `after` = last consumed message id. |
 | HTTP 405 on `/mcp` | You used GET. The MCP endpoint is POST-only. | Send JSON-RPC with POST. |
 | JSON-RPC error `-32601` | Unknown MCP method name. | Use only `initialize`, `ping`, `tools/list`, `tools/call`. |
+| HTTP 403 / `status: 403` `recipient_not_allowed` | The send recipient is not on the operator allowlist. | Ask the operator to allowlist it. There is no per-message approval to request instead. |
+| HTTP 403 / `status: 403` "read-only mode" | The operator set `AGENTBOX_READ_ONLY=1`; write tools/endpoints are disabled and `tools/list` shows only read tools. | Use the read tools, or ask the operator to lift read-only mode. |
+| HTTP 429 `daily_limit_reached` | Send limit hit: 20/inbox/day or 80/deployment/day (see `scope` in the response). | Wait for the next UTC day. Do not retry in a loop. |
+| Send result `status: "unknown"` | The provider may have accepted the mail (timeout/5xx); outcome is genuinely unknown. | Do NOT resend. Replay the same `idempotency_key` to read the recorded outcome. |
 | Webhook signature mismatch | You verified with the wrong secret or the wrong string. | Recompute HMAC-SHA256 with the inbox `webhook_secret` over exactly `timestamp + "." + raw_body`, using the `X-Agent-Mail-Timestamp` header value and the raw, unparsed body. |
 
 ## Hard limits (plan around these)
 
-- **Receive-only.** No sending (no SMTP, no send API) in this version.
+- **Sending is allowlist-gated** (see "Sending"): operator allowlist only,
+  20 sends/inbox/day, 80/day deployment-wide, no per-message approval
+  prompt, no anonymous sending, From fixed to your inbox address.
+- **No OAuth, no self-service signup.** Inbox creation needs the operator
+  ADMIN token; everything else needs the per-inbox API key. Self-hosters
+  can set `AGENTBOX_READ_ONLY=1` to disable all write tools/endpoints.
 - **500 messages per inbox per day.** Excess mail is dropped and counted.
 - **Attachments are metadata only** (filename, MIME type, size). File bodies
   are not stored and cannot be downloaded.

@@ -30,6 +30,16 @@ CF_ZONE_ID = "YOUR_ZONE_ID"
 # the zone, and each inbox consumes one literal rule. 150 leaves headroom
 # for other systems on the same zone. Create returns 429 past the cap.
 MAX_INBOXES = "150"
+# Sending allowlist (comma-separated recipient addresses). This allowlist
+# plus the daily limits (20/inbox, 80/deployment) is the sending approval
+# model - there is no per-message approval prompt. Empty = sending refuses
+# every recipient. Example: SEND_ALLOWLIST = "ops@example.com,agent2@mail.example.com"
+SEND_ALLOWLIST = ""
+# Read-only mode: "1" exposes only the four MCP read tools, refuses write
+# tools, and 403s REST write endpoints (create/send/webhook update).
+AGENTBOX_READ_ONLY = "0"
 # Secrets are NOT set here. Set them with wrangler (see README "Quick start"):
 #   wrangler secret put ADMIN_TOKEN
 #   wrangler secret put CF_API_TOKEN
+#   wrangler secret put RESEND_API_KEY   # optional: primary send provider
+#   wrangler secret put BREVO_API_KEY    # optional: backup send provider

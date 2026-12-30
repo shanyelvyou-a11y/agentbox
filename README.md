@@ -1,11 +1,20 @@
 # AgentBox
 
-**Email inboxes for AI agents** — an open-source, self-hosted inbox service that
-gives any AI agent its own email address: create inboxes by API, receive mail
-with verification codes and confirmation links extracted as structured JSON,
-and get notified by signed webhook or long-poll. Runs on Cloudflare Workers +
-KV at near-zero cost: the Cloudflare free tier (Email Routing included) covers
-typical self-hosted use — up to 150 inboxes by default (see Limits).
+[![shanyelvyou-a11y/agentbox MCP server](https://glama.ai/mcp/servers/shanyelvyou-a11y/agentbox/badges/score.svg)](https://glama.ai/mcp/servers/shanyelvyou-a11y/agentbox)
+
+**Email inboxes for AI agents** (v1.1.0) — an open-source, self-hosted inbox
+service that gives any AI agent its own email address: create inboxes by API,
+receive mail with verification codes and confirmation links extracted as
+structured JSON, review actionable mail, get notified by signed webhook or
+long-poll, and send mail to operator-allowlisted recipients under daily
+limits. Runs on Cloudflare Workers + KV at near-zero cost: the Cloudflare
+free tier (Email Routing included) covers typical self-hosted use — up to
+150 inboxes by default (see Limits).
+
+Stated plainly: there is **no OAuth and no self-service signup**. Inbox
+creation requires the operator's ADMIN token; every other call requires
+that inbox's own API key. Self-hosting (this repository) is the public
+route; a deployed instance serves its operator's agents, not the public.
 
 Agents don't read raw MIME. AgentBox parses every incoming message for them:
 OTP / verification codes (with confidence levels), confirmation links, all
@@ -19,11 +28,17 @@ native MCP server, so a tool-using agent can work its inbox directly.
 | Source | Open source (MIT), self-hosted | Closed, hosted only |
 | Cost | Your Cloudflare account; free tier covers typical use | Per-inbox subscription |
 | Data | Parsed messages live in your own KV namespace (raw MIME and attachment files are not stored) | On the vendor's servers |
-| Scope | Receive-only by design (codes/links/notifications) | Send + receive |
+| Scope | Receive + structured extraction + allowlist-gated sending | Send + receive |
 | Integration | REST API + MCP server + machine-readable `install.md` | API / SDK |
 
-AgentBox deliberately does **one thing**: receiving. Sending is out of scope —
-pair it with any send provider if you need outbound mail.
+Sending is deliberately gated, not a general outbound service: recipients
+must be on the operator allowlist (`SEND_ALLOWLIST`; empty by default in
+this snapshot, so nothing can be sent until the operator configures it),
+From is fixed to the sending inbox, limits are 20/inbox/day and
+80/deployment/day, and `idempotency_key` makes retries safe. The allowlist
+plus limits are the approval model — there is currently no per-message
+owner approval prompt and no anonymous sending. Providers are
+operator-configured (Resend primary, Brevo backup).
 
 ## Quick start
 
@@ -63,9 +78,12 @@ cp wrangler.toml.example wrangler.toml
 #    CF_ZONE_ID (find it in the dashboard: your domain → Overview →
 #    right-hand sidebar → Zone ID)
 
-# 3. Set the two secrets (values are yours; never commit them)
+# 3. Set the secrets (values are yours; never commit them)
 npx wrangler secret put ADMIN_TOKEN    # operator token; guards inbox creation
 npx wrangler secret put CF_API_TOKEN   # the Email Routing token from above
+# Optional, only if you enable sending (see SEND_ALLOWLIST in wrangler.toml):
+npx wrangler secret put RESEND_API_KEY # primary send provider
+npx wrangler secret put BREVO_API_KEY  # backup send provider
 
 # 4. Deploy
 npx wrangler deploy
@@ -102,27 +120,48 @@ Full details in [install.md](install.md).
   `webhook_secret` are returned **exactly once**. Past `MAX_INBOXES`
   (default in the example config: 150) creation returns `429`.
 - Read mail (per-inbox API key as `Authorization: Bearer <api_key>`; a key
-  only ever opens its own inbox — no key → 401, another inbox's key → 403):
+  only ever opens its own inbox — no/wrong key → 401 with a
+  `WWW-Authenticate: Bearer` header, another inbox's key → 403):
   - `GET /inboxes/{addr}/messages?limit=50` — newest first, with extractions
   - `GET /inboxes/{addr}/messages/{id}` — full message
   - `GET /inboxes/{addr}/wait?timeout=30&after={message_id}` — long-poll;
     `after` is your cursor, only newer messages are returned
+- Send mail: `POST /inboxes/{addr}/send` (per-inbox API key; From fixed to
+  `{addr}`; allowlisted recipients only; 20/inbox/day, 80/day total;
+  `idempotency_key` for safe retries; provider timeout/5xx returns
+  `status: "unknown"` — do not resend).
+- Update webhook: `PATCH /inboxes/{addr}/webhook` (inbox key or ADMIN token).
+- Read-only mode: set `AGENTBOX_READ_ONLY=1` and MCP `tools/list` exposes
+  only the four read tools, write-tool calls are refused (403), and the
+  REST write endpoints (create/send/webhook update) return 403. Default off.
 - `GET /install.md`, `GET /llms.txt` — machine-readable docs, served live
   (source of truth: `src/docs.js`, dual-written with the repo-root files).
 
 ### MCP
 
 `POST /mcp` — stateless Streamable HTTP, JSON-RPC 2.0, one request → one JSON
-response (no SSE, no sessions). Tools:
+response (no SSE, no sessions). `initialize` negotiates protocol versions
+`2025-06-18` / `2025-03-26` / `2024-11-05` (unsupported requests get the
+latest supported version, never an echo). Seven tools, each with a `title`
+and MCP `annotations` (readOnly/destructive/idempotent/openWorld hints,
+stated honestly — e.g. `send_email` is `idempotentHint: false` because the
+idempotency key is caller-supplied, and `openWorldHint: true`):
 
-- `create_inbox` (ADMIN token) `{name, webhook_url?}`
-- `list_messages` `{address, limit?}`
-- `get_message` `{address, message_id}`
+- `get_actionable` `{address, limit?}` — pending actionable mail (read-only)
+- `report_outcome` `{address, message_id, outcome}` — handling feedback (write)
+- `create_inbox` (ADMIN token) `{name, webhook_url?}` (write)
+- `list_messages` `{address, limit?}` (read-only)
+- `get_message` `{address, message_id}` (read-only)
+- `send_email` `{address, to, subject, text?, html?, reply_to?,
+  idempotency_key?}` — allowlisted recipients only (write, open-world)
 - `wait_for_message` `{address, timeout_seconds? (default 20, max 50), after?}`
+  (read-only)
 
 The token travels in the MCP request's `Authorization: Bearer` header — the
 ADMIN token for `create_inbox`, the inbox's own API key for the other tools.
-There is no anonymous access.
+There is no anonymous access and no OAuth. Tool-level 401s also carry a
+`WWW-Authenticate: Bearer` HTTP response header. `server.json` in this repo
+is the official MCP Registry record for the reference deployment.
 
 ### Webhooks
 
@@ -137,7 +176,10 @@ message record. Dedupe retries by `event_id`. Test sink: `POST /sink` records ca
 
 ## Limits
 
-- **Receive-only.** No sending in this version.
+- **Sending is allowlist-gated**: operator allowlist only (empty by
+  default), 20/inbox/day, 80/deployment/day, no per-message approval
+  prompt, no anonymous sending. **No OAuth, no self-service signup** —
+  inbox creation is operator-only by design.
 - **500 messages per inbox per day**; excess is dropped and counted.
 - **Attachments are metadata only** (name, MIME type, size) — bodies are not
   stored.
@@ -173,10 +215,10 @@ message record. Dedupe retries by `event_id`. Test sink: `POST /sink` records ca
 ## Development
 
 ```bash
-npm test   # node tests/v2-harness.mjs && node tests/mcp-harness.mjs
+npm test   # all harnesses: REST/webhook, MCP/docs, send core, KV counter, smart inbox
 ```
 
-Both harnesses run the Worker against an in-memory KV stub — no Cloudflare
+All harnesses run the Worker against in-memory KV stubs — no Cloudflare
 account needed.
 
 ## License
