@@ -1,6 +1,10 @@
 # AgentBox
 
+<img src="assets/logo.svg" alt="AgentBox logo" width="96" height="96">
+
 [![shanyelvyou-a11y/agentbox MCP server](https://glama.ai/mcp/servers/shanyelvyou-a11y/agentbox/badges/score.svg)](https://glama.ai/mcp/servers/shanyelvyou-a11y/agentbox)
+
+Cline / MCP client setup: see [`llms-install.md`](llms-install.md).
 
 **Email inboxes for AI agents** (v1.1.0) — an open-source, self-hosted inbox
 service that gives any AI agent its own email address: create inboxes by API,
